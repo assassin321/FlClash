@@ -1,0 +1,190 @@
+import 'dart:async';
+
+import 'package:fl_clash/clash/clash.dart';
+import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/plugins/app.dart';
+import 'package:fl_clash/state.dart';
+import 'package:fl_clash/widgets/widgets.dart';
+import 'package:material_ui/material_ui.dart';
+
+class FcmStatusData {
+  final int? minutes;
+  final bool isConnected;
+
+  const FcmStatusData({this.minutes, required this.isConnected});
+}
+
+final _fcmStatusNotifier = ValueNotifier<FcmStatusData>(
+  const FcmStatusData(isConnected: false),
+);
+
+class FcmStatus extends StatefulWidget {
+  const FcmStatus({super.key});
+
+  @override
+  State<FcmStatus> createState() => _FcmStatusState();
+}
+
+class _FcmStatusState extends State<FcmStatus> {
+  late final VoidCallback _tickListener;
+  Timer? _initTimer;
+  bool _isUpdating = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _tickListener = _updateFcmStatus;
+    dashboardRefreshManager.tick5s.addListener(_tickListener);
+    _initTimer = Timer(const Duration(milliseconds: 1000), _updateFcmStatus);
+  }
+
+  @override
+  void dispose() {
+    _initTimer?.cancel();
+    dashboardRefreshManager.tick5s.removeListener(_tickListener);
+    super.dispose();
+  }
+
+  Future<void> _updateFcmStatus() async {
+    if (!mounted) return;
+    if (!TickerMode.getValuesNotifier(context).value.enabled) return;
+    if (_isUpdating) return;
+    _isUpdating = true;
+
+    try {
+      final summary = await clashCore.getConnectionsSummary(
+        maxAge: const Duration(seconds: 4),
+      );
+
+      if (summary.fcmStart <= 0) {
+        _fcmStatusNotifier.value = const FcmStatusData(isConnected: false);
+      } else {
+        final start = DateTime.fromMillisecondsSinceEpoch(summary.fcmStart);
+        final duration = DateTime.now().difference(start);
+        final minutes = duration.inMinutes + 1;
+        _fcmStatusNotifier.value = FcmStatusData(
+          minutes: minutes,
+          isConnected: true,
+        );
+      }
+    } catch (e) {
+      // Ignore error, keep current value
+    } finally {
+      _isUpdating = false;
+    }
+  }
+
+  Future<void> _showFcmInfoDialog(BuildContext context) async {
+    await globalState.showCommonDialog<void>(
+      child: CommonDialog(
+        title: 'FCM',
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.of(context, rootNavigator: true).pop();
+            },
+            child: Text(appLocalizations.confirm),
+          ),
+        ],
+        child: Text(
+          system.isAndroid
+              ? '${appLocalizations.fcmTip}${appLocalizations.fcmAndroidTip}'
+              : appLocalizations.fcmTip,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: getWidgetHeight(context, 1),
+      child: CommonCard(
+        onPressed: system.isAndroid ? () => app.openFcmDiagnostics() : null,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Container(
+              height: globalState.measure.titleMediumHeight + 14,
+              padding: baseInfoEdgeInsets.copyWith(top: 14.ap, bottom: 0),
+              child: Row(
+                mainAxisSize: MainAxisSize.max,
+                children: [
+                  AppIcon(
+                    Icons.cloud_outlined,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    flex: 1,
+                    child: TooltipText(
+                      text: Text(
+                        'FCM',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          color: context.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  AspectRatio(
+                    aspectRatio: 1,
+                    child: IconButton(
+                      padding: EdgeInsets.zero,
+                      onPressed: () => _showFcmInfoDialog(context),
+                      icon: AppIcon(
+                        size: 16.ap,
+                        Icons.info_outline,
+                        color: context.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Container(
+              padding: baseInfoEdgeInsets.copyWith(top: 0),
+              child: Align(
+                alignment: Alignment.bottomLeft,
+                child: ValueListenableBuilder<FcmStatusData>(
+                  valueListenable: _fcmStatusNotifier,
+                  builder: (_, status, _) {
+                    if (status.isConnected && status.minutes != null) {
+                      return Row(
+                        mainAxisAlignment: MainAxisAlignment.start,
+                        crossAxisAlignment: CrossAxisAlignment.baseline,
+                        textBaseline: TextBaseline.alphabetic,
+                        children: [
+                          Text(
+                            '${status.minutes}',
+                            style: context.textTheme.bodyLarge?.toLight
+                                .adjustSize(2),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            ' Minutes',
+                            style: context.textTheme.bodyMedium?.toLight
+                                .adjustSize(0),
+                          ),
+                        ],
+                      );
+                    } else {
+                      return Text(
+                        appLocalizations.noStatusAvailable,
+                        style: context.textTheme.bodyMedium?.toLight.adjustSize(
+                          0,
+                        ),
+                      );
+                    }
+                  },
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

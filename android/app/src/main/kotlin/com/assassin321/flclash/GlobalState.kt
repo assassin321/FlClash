@@ -1,0 +1,231 @@
+package com.assassin321.flclash
+
+import android.content.ComponentName
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.service.quicksettings.TileService
+import com.assassin321.flclash.plugins.AppPlugin
+import com.assassin321.flclash.plugins.TilePlugin
+import com.assassin321.flclash.plugins.VpnPlugin
+import com.assassin321.flclash.services.FlClashTileService
+import com.assassin321.flclash.widget.HomeWidgets
+import io.flutter.embedding.engine.FlutterEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+enum class RunState {
+    START,
+    PENDING,
+    STOP
+}
+
+object GlobalState {
+    val runLock = ReentrantLock()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    const val NOTIFICATION_CHANNEL = "FlClash"
+    const val NOTIFICATION_CHANNEL_HIGH = "FlClash_High"
+    const val NOTIFICATION_CHANNEL_SUSPENDED = "FlClash_Suspended"
+    const val NOTIFICATION_ID = 1
+
+    private const val TOGGLE_DEBOUNCE_MS = 1000L
+    private const val PENDING_TIMEOUT_MS = 5000L
+    private const val COLD_START_TIMEOUT_MS = 45_000L
+    private const val STOP_LOCK_TIMEOUT_MS = 5000L
+
+    @Volatile
+    private var lastToggleAt = 0L
+
+    @Volatile
+    var currentRunState: RunState = RunState.STOP
+        private set
+
+    private val _runState = MutableStateFlow(RunState.STOP)
+    val runState = _runState.asStateFlow()
+
+    private var pendingTimeoutJob: Job? = null
+
+    var flutterEngine: FlutterEngine? = null
+
+    @Volatile
+    var isSmartStopped = false
+
+    @Volatile
+    var smartStopOverride = false
+
+    @Volatile
+    var isStopping = false
+
+    @Volatile
+    var currentProfileName: String = ""
+        set(value) {
+            if (field != value) {
+                field = value
+                requestTileUpdate()
+            }
+        }
+
+    @Volatile
+    var isSpeedNotificationEnabled: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                requestTileUpdate()
+            }
+        }
+
+    @Volatile
+    var isNotificationHighPriority: Boolean = false
+
+    fun updateRunState(newState: RunState) {
+        if (currentRunState == newState) return
+
+        if (newState != RunState.PENDING) {
+            pendingTimeoutJob?.cancel()
+            pendingTimeoutJob = null
+        }
+        currentRunState = newState
+        _runState.value = newState
+        requestTileUpdate()
+        mainHandler.post { HomeWidgets.refreshAll(FlClashApplication.getAppContext()) }
+    }
+
+    private val tileRetryRunnable = Runnable {
+        FlClashTileService.refreshActive()
+        requestListeningStateSafely()
+    }
+
+    fun requestTileUpdate() {
+        mainHandler.post {
+            FlClashTileService.refreshActive()
+            requestListeningStateSafely()
+            mainHandler.removeCallbacks(tileRetryRunnable)
+            mainHandler.postDelayed(tileRetryRunnable, 1000L)
+        }
+    }
+
+    private fun requestListeningStateSafely() {
+        runCatching {
+            val context = FlClashApplication.getAppContext()
+            TileService.requestListeningState(
+                context,
+                ComponentName(context, FlClashTileService::class.java)
+            )
+        }.onFailure {
+            android.util.Log.w("GlobalState", "requestTileUpdate failed: ${it.message}")
+        }
+    }
+
+    private fun startPendingTimeout(timeoutMs: Long = PENDING_TIMEOUT_MS) {
+        pendingTimeoutJob?.cancel()
+        pendingTimeoutJob = scope.launch {
+            delay(timeoutMs)
+            if (currentRunState == RunState.PENDING) {
+                android.util.Log.w("GlobalState", "PENDING state timeout, resetting to STOP")
+                updateRunState(RunState.STOP)
+            }
+        }
+    }
+
+    fun updateIsStopping(value: Boolean) {
+        isStopping = value
+        runCatching {
+            val ts = if (value) System.currentTimeMillis() else 0L
+            FlClashApplication.getAppContext()
+                .getSharedPreferences("vpn_state", android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putLong("stop_lock_ts", ts)
+                .apply()
+        }
+    }
+
+    fun isCurrentlyStopping(): Boolean {
+        if (isStopping) return true
+        return runCatching {
+            val sp = FlClashApplication.getAppContext()
+                .getSharedPreferences("vpn_state", android.content.Context.MODE_PRIVATE)
+            val ts = sp.getLong("stop_lock_ts", 0L)
+            if (ts == 0L) return false
+
+            val now = System.currentTimeMillis()
+            if (now - ts > STOP_LOCK_TIMEOUT_MS) {
+                sp.edit().remove("stop_lock_ts").apply()
+                false
+            } else {
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+    fun getCurrentAppPlugin(): AppPlugin? =
+        flutterEngine?.plugins?.get(AppPlugin::class.java) as? AppPlugin
+
+    fun syncStatus() {
+        if (currentRunState == RunState.PENDING) return
+        val status = VpnPlugin.getStatus()
+        updateRunState(if (status) RunState.START else RunState.STOP)
+    }
+
+    suspend fun getText(text: String): String = getCurrentAppPlugin()?.getText(text) ?: ""
+
+    fun getCurrentTilePlugin(): TilePlugin? =
+        flutterEngine?.plugins?.get(TilePlugin::class.java) as? TilePlugin
+
+    fun handleToggle() {
+        if (!acquireToggleSlot()) return
+        when (currentRunState) {
+            RunState.START -> handleStop(skipDebounce = true)
+            RunState.STOP -> handleStart(skipDebounce = true)
+            RunState.PENDING -> Unit
+        }
+    }
+
+    fun handleStart(skipDebounce: Boolean = false): Boolean {
+        if (!skipDebounce && !acquireToggleSlot()) return false
+        if (currentRunState != RunState.STOP) return false
+
+        updateRunState(RunState.PENDING)
+        runLock.withLock {
+            val tilePlugin = getCurrentTilePlugin()
+            startPendingTimeout(if (tilePlugin != null) PENDING_TIMEOUT_MS else COLD_START_TIMEOUT_MS)
+            tilePlugin?.handleStart() ?: ColdStart.start()
+        }
+        return true
+    }
+
+    fun handleStop(skipDebounce: Boolean = false) {
+        if (!skipDebounce && !acquireToggleSlot()) return
+        if (currentRunState != RunState.START) return
+
+        updateRunState(RunState.PENDING)
+        startPendingTimeout()
+        runLock.withLock {
+            getCurrentTilePlugin()?.handleStop() ?: ColdStart.stop()
+        }
+    }
+
+    private fun acquireToggleSlot(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        synchronized(this) {
+            if (now - lastToggleAt < TOGGLE_DEBOUNCE_MS) return false
+            lastToggleAt = now
+            return true
+        }
+    }
+
+    fun notifyLowMemory() {
+        runCatching { flutterEngine?.dartExecutor?.notifyLowMemoryWarning() }
+    }
+}

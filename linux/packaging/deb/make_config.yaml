@@ -1,0 +1,42 @@
+display_name: FlClash
+package_name: FlClash
+maintainer:
+  name: assassin321
+  email: assassin321@gmail.com
+
+priority: optional
+section: x11
+installed_size: 6604
+essential: false
+icon: ./assets/images/icon.png
+
+dependencies:
+  - libayatana-appindicator3-dev
+  - libkeybinder-3.0-dev
+  - libcap2-bin
+
+keywords:
+  - FlClash
+  - Clash
+  - ClashMeta
+  - Mihomo
+  - Proxy
+
+generic_name: FlClash
+
+categories:
+  - Network
+
+startup_notify: true
+startup_wm_class: com.assassin321.flclash
+
+extra_files:
+  linux/packaging/polkit/90-flclash.rules: usr/share/polkit-1/rules.d/90-flclash.rules
+
+postinstall_scripts:
+  - |
+    CORE_PATH="/usr/share/FlClash/FlClashCore"
+    if [ -f "$CORE_PATH" ]; then
+      setcap 'cap_net_admin,cap_net_bind_service,cap_net_raw,cap_sys_ptrace=+ep' "$CORE_PATH" && sync
+    fi
+    rm -f /etc/polkit-1/rules.d/90-flclash.rules /etc/polkit-1/rules.d/99-flclash.rules /usr/share/polkit-1/rules.d/99-flclash.rules
